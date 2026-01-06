@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using StackExchange.Redis;
+using System.Text.Json;
 using UserService.Data;
 using UserService.Models;
 
@@ -10,16 +12,29 @@ namespace UserService.Controllers
     public class UsersController : ControllerBase
     {
         private readonly AppDbContext _context;
+        private readonly IDatabase _redis;
 
-        public UsersController(AppDbContext context)
+        public UsersController(AppDbContext context, IConnectionMultiplexer redis)
         {
             _context = context;
+            _redis = redis.GetDatabase();
         }
 
         [HttpGet]
         public async Task<ActionResult<IEnumerable<User>>> GetAll()
         {
-            return await _context.Users.ToListAsync();
+            // Regarder dans le cache Redis
+            var cached = await _redis.StringGetAsync("users:all");
+            if (cached.HasValue)
+            {
+                var cachedUsers = JsonSerializer.Deserialize<List<User>>(cached.ToString());
+                return Ok(cachedUsers);
+            }
+
+            // Si pas en cache, récupérer depuis la DB
+            var users = await _context.Users.ToListAsync();
+            await _redis.StringSetAsync("users:all", JsonSerializer.Serialize(users), TimeSpan.FromSeconds(30));
+            return Ok(users);
         }
 
         [HttpGet("{id}")]
@@ -36,6 +51,10 @@ namespace UserService.Controllers
             user.CreatedAt = DateTime.UtcNow;
             _context.Users.Add(user);
             await _context.SaveChangesAsync();
+
+            // Invalide le cache
+            await _redis.KeyDeleteAsync("users:all");
+
             return CreatedAtAction(nameof(GetById), new { id = user.Id }, user);
         }
 
@@ -46,6 +65,10 @@ namespace UserService.Controllers
             if (user == null) return NotFound();
             _context.Users.Remove(user);
             await _context.SaveChangesAsync();
+
+            // Invalidate cache
+            await _redis.KeyDeleteAsync("users:all");
+
             return NoContent();
         }
     }
